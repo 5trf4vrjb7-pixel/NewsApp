@@ -1,0 +1,882 @@
+
+trigger:
+  - main
+
+pool:
+  name: Default
+
+variables:
+  - group: Coverity-Configuration
+
+steps:
+
+# 1. Checkout source code
+- checkout: self
+
+# 2. Configure Coverity environment
+- task: PowerShell@2
+  displayName: 'Configure Coverity Environment'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $COVERITY_BIN = "C:\Program Files\Coverity\Coverity Static Analysis\bin"
+
+      $requiredFiles = @(
+          "coverity.exe",
+          "cov-analyze.exe",
+          "cov-commit-defects.exe",
+          "cov-format-errors.exe"
+      )
+
+      foreach ($file in $requiredFiles) {
+          $path = Join-Path $COVERITY_BIN $file
+
+          if (-not (Test-Path $path)) {
+              throw "Required Coverity executable not found: $path"
+          }
+      }
+
+      Write-Host "Coverity installation verified."
+      Write-Host "##vso[task.prependpath]$COVERITY_BIN"
+
+# 3. Prepare intermediate directory
+- task: PowerShell@2
+  displayName: 'Prepare Coverity Intermediate Directory'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $idir = "$(Build.SourcesDirectory)\cov-int"
+
+      if (Test-Path $idir) {
+          Write-Host "Removing previous Coverity intermediate directory..."
+          Remove-Item -Path $idir -Recurse -Force
+      }
+
+      if (Test-Path $idir) {
+          throw "Could not remove existing intermediate directory: $idir"
+      }
+
+      Write-Host "Intermediate directory cleaned."
+      Write-Host "Coverity will create it during capture."
+
+# 4. Capture the entire project
+- task: PowerShell@2
+  displayName: 'Coverity Source Capture - Whole Project'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $ErrorActionPreference = 'Continue'
+
+      $projectDir = "$(Build.SourcesDirectory)"
+      $idir = Join-Path $projectDir "cov-int"
+
+      Write-Host "Starting filesystem source capture..."
+      Write-Host "Project directory: $projectDir"
+      Write-Host "Intermediate directory: $idir"
+
+      & coverity.exe capture `
+          --disable-build-command-inference `
+          --project-dir "$projectDir" `
+          --dir "$idir"
+
+      $captureExitCode = $LASTEXITCODE
+
+      if ($captureExitCode -ne 0) {
+          throw "Coverity source capture failed. Exit code: $captureExitCode"
+      }
+
+      Write-Host "Source capture completed successfully."
+
+# 5. Analyze captured source
+- task: PowerShell@2
+  displayName: 'Coverity Static Analysis'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $projectDir = "$(Build.SourcesDirectory)"
+      $idir = Join-Path $projectDir "cov-int"
+
+      Write-Host "Starting Coverity analysis..."
+
+      & cov-analyze `
+          --dir "$idir" `
+          --strip-path "$projectDir"
+
+      $analyzeExitCode = $LASTEXITCODE
+
+      if ($analyzeExitCode -ne 0) {
+          throw "Coverity analysis failed. Exit code: $analyzeExitCode"
+      }
+
+      Write-Host "Coverity analysis completed."
+
+# 6. Upload results to Coverity Connect
+- task: PowerShell@2
+  displayName: 'Upload Results to Coverity Connect'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $idir = "$(Build.SourcesDirectory)\cov-int"
+
+      & cov-commit-defects `
+          --dir "$idir" `
+          --url "$(COVERITY_URL)" `
+          --user "$(COVERITY_USER)" `
+          --password "$(COVERITY_PASSPHRASE)" `
+          --stream "$(COVERITY_STREAM)"
+
+      $uploadExitCode = $LASTEXITCODE
+
+      if ($uploadExitCode -ne 0) {
+          throw "Coverity upload failed. Exit code: $uploadExitCode"
+      }
+
+      Write-Host "Results uploaded successfully."
+
+# 7. Generate Coverity CSV Report
+- task: PowerShell@2
+  displayName: 'Generate Coverity CSV Report'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $ErrorActionPreference = 'Stop'
+
+      $idir = "$(Build.SourcesDirectory)\cov-int"
+
+      $reportDir = "$(Build.ArtifactStagingDirectory)\Coverity-Reports"
+      $tempDir = "$(Agent.TempDirectory)\Coverity-CSV"
+
+      $jsonFile = Join-Path $tempDir "coverity-results.json"
+      $csvFile = Join-Path $reportDir "coverity-results.csv"
+
+      $covFormat = "C:\Program Files\Coverity\Coverity Static Analysis\bin\cov-format-errors.exe"
+
+      Write-Host "======================================"
+      Write-Host "Generating Coverity CSV Report"
+      Write-Host "======================================"
+
+      if (!(Test-Path $covFormat)) {
+          throw "cov-format-errors.exe not found: $covFormat"
+      }
+
+      if (!(Test-Path $idir)) {
+          throw "Coverity intermediate directory not found: $idir"
+      }
+
+      New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+      New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+      # Generate JSON as an intermediate format
+      Write-Host "Generating Coverity JSON output..."
+
+      & $covFormat --dir "$idir" --json-output-v10 "$jsonFile"
+
+      $formatExitCode = $LASTEXITCODE
+
+      if ($formatExitCode -ne 0) {
+          throw "Coverity report generation failed. Exit code: $formatExitCode"
+      }
+
+      if (!(Test-Path $jsonFile)) {
+          throw "Coverity JSON report was not generated."
+      }
+
+      # Read Coverity JSON
+      Write-Host "Reading Coverity findings..."
+
+      $jsonContent = Get-Content $jsonFile -Raw
+
+      if ([string]::IsNullOrWhiteSpace($jsonContent)) {
+          throw "Coverity JSON report is empty."
+      }
+
+      $report = $jsonContent | ConvertFrom-Json
+
+      # Identify the findings array
+      $issues = @()
+
+      if ($report -is [System.Array]) {
+          $issues = @($report)
+      }
+      elseif ($null -ne $report.issues) {
+          $issues = @($report.issues)
+      }
+      elseif ($null -ne $report.defects) {
+          $issues = @($report.defects)
+      }
+      else {
+          throw "Could not locate the findings array in Coverity JSON. Root properties: $($report.PSObject.Properties.Name -join ', ')"
+      }
+
+      Write-Host "Total findings identified: $($issues.Count)"
+
+      # Flatten issue properties for CSV output
+      function Add-FlatProperties {
+          param(
+              $InputObject,
+              [string]$Prefix,
+              [hashtable]$Output
+          )
+
+          if ($null -eq $InputObject) {
+              $Output[$Prefix] = ""
+              return
+          }
+
+          if (
+              $InputObject -is [string] -or
+              $InputObject.GetType().IsPrimitive -or
+              $InputObject -is [decimal] -or
+              $InputObject -is [datetime]
+          ) {
+              $Output[$Prefix] = $InputObject
+              return
+          }
+
+          if (
+              $InputObject -is [System.Array] -or
+              $InputObject -is [System.Collections.IList]
+          ) {
+              $Output[$Prefix] = ConvertTo-Json -InputObject $InputObject -Depth 20 -Compress
+              return
+          }
+
+          foreach ($property in $InputObject.PSObject.Properties) {
+
+              $propertyName = if ([string]::IsNullOrWhiteSpace($Prefix)) {
+                  $property.Name
+              }
+              else {
+                  "$Prefix.$($property.Name)"
+              }
+
+              Add-FlatProperties `
+                  -InputObject $property.Value `
+                  -Prefix $propertyName `
+                  -Output $Output
+          }
+      }
+
+      # Convert each finding into a flattened row
+      $rows = @()
+
+      foreach ($issue in $issues) {
+          $flatRow = @{}
+
+          Add-FlatProperties `
+              -InputObject $issue `
+              -Prefix "" `
+              -Output $flatRow
+
+          $rows += ,$flatRow
+      }
+
+      # Handle a scan with no findings
+      if ($rows.Count -eq 0) {
+          Write-Host "No findings returned by Coverity."
+
+          $rows = @(
+              @{
+                  FindingCount = 0
+                  Message = "No findings reported by Coverity."
+              }
+          )
+      }
+
+      # Build a consistent CSV column list
+      $allColumns = @(
+          $rows |
+          ForEach-Object { $_.Keys } |
+          Sort-Object -Unique
+      )
+
+      $csvRows = foreach ($row in $rows) {
+
+          $orderedRow = [ordered]@{}
+
+          foreach ($column in $allColumns) {
+              if ($row.ContainsKey($column)) {
+                  $orderedRow[$column] = $row[$column]
+              }
+              else {
+                  $orderedRow[$column] = ""
+              }
+          }
+
+          [PSCustomObject]$orderedRow
+      }
+
+      # Export CSV
+      $csvRows |
+          Export-Csv `
+              -Path $csvFile `
+              -NoTypeInformation `
+              -Encoding UTF8
+
+      if (!(Test-Path $csvFile)) {
+          throw "Coverity CSV report was not generated."
+      }
+
+      $reportInfo = Get-Item $csvFile
+
+      Write-Host "======================================"
+      Write-Host "Coverity CSV Report Generated"
+      Write-Host "======================================"
+      Write-Host "Findings: $($issues.Count)"
+      Write-Host "CSV Report: $csvFile"
+      Write-Host "File Size: $([math]::Round($reportInfo.Length / 1KB, 2)) KB"
+
+# 8. Generate Human-Readable Coverity PDF Report
+- task: PowerShell@2
+  displayName: 'Generate Coverity PDF Security Report'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $ErrorActionPreference = 'Stop'
+
+      $reportDir = "$(Build.ArtifactStagingDirectory)\Coverity-Reports"
+      $csvFile = Join-Path $reportDir "coverity-results.csv"
+      $pdfFile = Join-Path $reportDir "coverity-security-report.pdf"
+
+      $pythonScript = "$(Agent.TempDirectory)\generate-coverity-report.py"
+
+      if (!(Test-Path $csvFile)) {
+          throw "Coverity CSV report not found: $csvFile"
+      }
+
+      # Locate Python
+      $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+
+      if ($null -eq $pythonCommand) {
+          throw "Python 3 is required on the build agent but was not found in PATH."
+      }
+
+      Write-Host "Python found: $($pythonCommand.Source)"
+
+      # Install ReportLab if not already installed
+      & python -m pip install --disable-pip-version-check reportlab
+
+      if ($LASTEXITCODE -ne 0) {
+          throw "Failed to install ReportLab."
+      }
+
+      # Set report metadata for Python
+      $env:COVERITY_CSV = $csvFile
+      $env:COVERITY_PDF = $pdfFile
+      $env:COVERITY_PROJECT = "$(Build.Repository.Name)"
+      $env:COVERITY_STREAM = "$(COVERITY_STREAM)"
+      $env:COVERITY_BUILD = "$(Build.BuildNumber)"
+
+      # Python PDF report generator
+      $pythonCode = @'
+      import csv
+      import os
+      import re
+      from datetime import datetime
+      from xml.sax.saxutils import escape
+
+      from reportlab.lib import colors
+      from reportlab.lib.enums import TA_CENTER
+      from reportlab.lib.pagesizes import A4, landscape
+      from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+      from reportlab.lib.units import mm
+      from reportlab.platypus import (
+          SimpleDocTemplate,
+          Paragraph,
+          Spacer,
+          Table,
+          TableStyle,
+          PageBreak,
+          KeepTogether
+      )
+
+      csv_file = os.environ["COVERITY_CSV"]
+      pdf_file = os.environ["COVERITY_PDF"]
+      project = os.environ.get("COVERITY_PROJECT", "Unknown")
+      stream = os.environ.get("COVERITY_STREAM", "Unknown")
+      build_number = os.environ.get("COVERITY_BUILD", "Unknown")
+
+      # Read CSV
+      with open(csv_file, newline="", encoding="utf-8-sig") as file:
+          reader = csv.DictReader(file)
+          if not reader.fieldnames:
+              raise RuntimeError("CSV file has no header row.")
+          records = list(reader)
+          headers = reader.fieldnames
+
+      # Handle the CSV placeholder generated when there are no findings
+      if records and any(
+          str(row.get("FindingCount", "")).strip() == "0"
+          for row in records
+      ):
+          findings = []
+      else:
+          findings = records
+
+      def normalize(value):
+          return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+      normalized_headers = {
+          normalize(header): header for header in headers
+      }
+
+      def get_value(record, *aliases):
+          for alias in aliases:
+              target = normalize(alias)
+
+              # Exact match first
+              if target in normalized_headers:
+                  value = record.get(normalized_headers[target])
+                  if value not in (None, ""):
+                      return str(value)
+
+              # Support flattened/nested JSON property names
+              for key, original in normalized_headers.items():
+                  if key.endswith(target):
+                      value = record.get(original)
+                      if value not in (None, ""):
+                          return str(value)
+
+          return "N/A"
+
+      def safe_text(value):
+          return escape(str(value or "N/A"))
+
+      total = len(findings)
+
+      severity_counts = {}
+      status_counts = {}
+      checker_counts = {}
+
+      for finding in findings:
+          severity = get_value(finding, "severity")
+          status = get_value(finding, "status")
+          checker = get_value(finding, "checker")
+
+          severity_counts[severity] = severity_counts.get(severity, 0) + 1
+          status_counts[status] = status_counts.get(status, 0) + 1
+          checker_counts[checker] = checker_counts.get(checker, 0) + 1
+
+      page_size = landscape(A4)
+
+      doc = SimpleDocTemplate(
+          pdf_file,
+          pagesize=page_size,
+          rightMargin=12 * mm,
+          leftMargin=12 * mm,
+          topMargin=20 * mm,
+          bottomMargin=19 * mm,
+          title="Coverity Security Assessment Report",
+          author="Black Duck Coverity"
+      )
+
+      styles = getSampleStyleSheet()
+
+      styles.add(ParagraphStyle(
+          name="CoverTitle",
+          parent=styles["Title"],
+          fontSize=24,
+          leading=30,
+          textColor=colors.HexColor("#17365D"),
+          alignment=TA_CENTER,
+          spaceAfter=8
+      ))
+
+      styles.add(ParagraphStyle(
+          name="CoverSubtitle",
+          parent=styles["Normal"],
+          fontSize=11,
+          leading=16,
+          textColor=colors.HexColor("#526477"),
+          alignment=TA_CENTER
+      ))
+
+      styles.add(ParagraphStyle(
+          name="SectionHeading",
+          parent=styles["Heading2"],
+          fontSize=14,
+          leading=18,
+          textColor=colors.HexColor("#17365D"),
+          spaceBefore=12,
+          spaceAfter=8
+      ))
+
+      styles.add(ParagraphStyle(
+          name="SmallCell",
+          parent=styles["BodyText"],
+          fontSize=7,
+          leading=9,
+          wordWrap="CJK"
+      ))
+
+      styles.add(ParagraphStyle(
+          name="SmallHeader",
+          parent=styles["BodyText"],
+          fontSize=7,
+          leading=9,
+          textColor=colors.white,
+          fontName="Helvetica-Bold"
+      ))
+
+      styles.add(ParagraphStyle(
+          name="SummaryNumber",
+          parent=styles["Normal"],
+          fontSize=19,
+          leading=24,
+          textColor=colors.HexColor("#17365D"),
+          alignment=TA_CENTER
+      ))
+
+      styles.add(ParagraphStyle(
+          name="SummaryLabel",
+          parent=styles["Normal"],
+          fontSize=8,
+          leading=11,
+          textColor=colors.HexColor("#526477"),
+          alignment=TA_CENTER
+      ))
+
+      story = []
+
+      # -------------------------------------------------
+      # Cover / report heading
+      # -------------------------------------------------
+      story.append(Spacer(1, 8 * mm))
+
+      story.append(Paragraph(
+          "COVERITY SECURITY ASSESSMENT",
+          styles["CoverTitle"]
+      ))
+
+      story.append(Paragraph(
+          "Static Application Security Testing (SAST) Report",
+          styles["CoverSubtitle"]
+      ))
+
+      story.append(Spacer(1, 10 * mm))
+
+      metadata = [
+          ["PROJECT", safe_text(project), "STREAM", safe_text(stream)],
+          ["BUILD", safe_text(build_number), "REPORT DATE",
+           datetime.now().strftime("%Y-%m-%d %H:%M:%S")]
+      ]
+
+      metadata_table = Table(
+          metadata,
+          colWidths=[30*mm, 100*mm, 30*mm, 100*mm]
+      )
+
+      metadata_table.setStyle(TableStyle([
+          ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#E8EEF5")),
+          ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#E8EEF5")),
+          ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#263445")),
+          ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+          ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
+          ("FONTSIZE", (0, 0), (-1, -1), 8),
+          ("GRID", (0, 0), (-1, -1), 0.4,
+           colors.HexColor("#D5DDE5")),
+          ("PADDING", (0, 0), (-1, -1), 9),
+          ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
+      ]))
+
+      story.append(metadata_table)
+      story.append(Spacer(1, 8 * mm))
+
+      # -------------------------------------------------
+      # 1. Executive summary
+      # -------------------------------------------------
+      story.append(Paragraph(
+          "1. Executive Summary",
+          styles["SectionHeading"]
+      ))
+
+      summary_data = [
+          [
+              Paragraph("TOTAL FINDINGS", styles["SummaryLabel"]),
+              Paragraph("SEVERITY CATEGORIES", styles["SummaryLabel"]),
+              Paragraph("STATUS CATEGORIES", styles["SummaryLabel"])
+          ],
+          [
+              Paragraph(str(total), styles["SummaryNumber"]),
+              Paragraph(str(len(severity_counts)), styles["SummaryNumber"]),
+              Paragraph(str(len(status_counts)), styles["SummaryNumber"])
+          ]
+      ]
+
+      summary_table = Table(
+          summary_data,
+          colWidths=[85*mm, 85*mm, 85*mm],
+          rowHeights=[10*mm, 17*mm]
+      )
+
+      summary_table.setStyle(TableStyle([
+          ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0F4F8")),
+          ("BOX", (0, 0), (-1, -1), 0.5,
+           colors.HexColor("#D5DDE5")),
+          ("INNERGRID", (0, 0), (-1, -1), 0.5,
+           colors.white),
+          ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+          ("TOPPADDING", (0, 0), (-1, -1), 5),
+          ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
+      ]))
+
+      story.append(summary_table)
+
+      # -------------------------------------------------
+      # 2. Severity breakdown
+      # -------------------------------------------------
+      story.append(Paragraph(
+          "2. Findings by Severity",
+          styles["SectionHeading"]
+      ))
+
+      severity_data = [["Severity", "Findings", "Percentage"]]
+
+      for severity, count in sorted(
+          severity_counts.items(),
+          key=lambda item: (-item[1], item[0])
+      ):
+          percentage = (count / total * 100) if total else 0
+          severity_data.append([
+              safe_text(severity),
+              str(count),
+              f"{percentage:.1f}%"
+          ])
+
+      if not findings:
+          severity_data.append(["No findings", "0", "0.0%"])
+
+      severity_table = Table(
+          severity_data,
+          colWidths=[75*mm, 35*mm, 35*mm],
+          repeatRows=1
+      )
+
+      severity_table.setStyle(TableStyle([
+          ("BACKGROUND", (0, 0), (-1, 0),
+           colors.HexColor("#17365D")),
+          ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+          ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+          ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+           [colors.white, colors.HexColor("#F0F4F8")]),
+          ("GRID", (0, 0), (-1, -1), 0.4,
+           colors.HexColor("#D5DDE5")),
+          ("FONTSIZE", (0, 0), (-1, -1), 8),
+          ("PADDING", (0, 0), (-1, -1), 7)
+      ]))
+
+      story.append(severity_table)
+
+      # -------------------------------------------------
+      # 3. Status breakdown
+      # -------------------------------------------------
+      story.append(Paragraph(
+          "3. Findings by Status",
+          styles["SectionHeading"]
+      ))
+
+      status_data = [["Status", "Findings", "Percentage"]]
+
+      for status, count in sorted(
+          status_counts.items(),
+          key=lambda item: (-item[1], item[0])
+      ):
+          percentage = (count / total * 100) if total else 0
+          status_data.append([
+              safe_text(status),
+              str(count),
+              f"{percentage:.1f}%"
+          ])
+
+      if not findings:
+          status_data.append(["No findings", "0", "0.0%"])
+
+      status_table = Table(
+          status_data,
+          colWidths=[75*mm, 35*mm, 35*mm],
+          repeatRows=1
+      )
+
+      status_table.setStyle(TableStyle([
+          ("BACKGROUND", (0, 0), (-1, 0),
+           colors.HexColor("#17365D")),
+          ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+          ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+          ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+           [colors.white, colors.HexColor("#F0F4F8")]),
+          ("GRID", (0, 0), (-1, -1), 0.4,
+           colors.HexColor("#D5DDE5")),
+          ("FONTSIZE", (0, 0), (-1, -1), 8),
+          ("PADDING", (0, 0), (-1, -1), 7)
+      ]))
+
+      story.append(status_table)
+
+      # -------------------------------------------------
+      # 4. Detailed findings
+      # -------------------------------------------------
+      story.append(PageBreak())
+
+      story.append(Paragraph(
+          "4. Detailed Security Findings",
+          styles["SectionHeading"]
+      ))
+
+      story.append(Paragraph(
+          f"Total findings included in this report: {total}",
+          styles["Normal"]
+      ))
+
+      story.append(Spacer(1, 5 * mm))
+
+      cell_style = styles["SmallCell"]
+      header_style = styles["SmallHeader"]
+
+      columns = [
+          ("CID", ("cid",)),
+          ("Severity", ("severity",)),
+          ("Status", ("status",)),
+          ("Checker", ("checker",)),
+          ("Affected File", ("file",)),
+          ("Function", ("function",)),
+          ("Owner", ("owner",)),
+          ("Classification", ("classification",))
+      ]
+
+      table_data = [[
+          Paragraph(label, header_style)
+          for label, aliases in columns
+      ]]
+
+      for finding in findings:
+          table_data.append([
+              Paragraph(
+                  safe_text(get_value(finding, *aliases)),
+                  cell_style
+              )
+              for label, aliases in columns
+          ])
+
+      if not findings:
+          table_data.append([
+              Paragraph(
+                  "No findings reported by Coverity.",
+                  cell_style
+              )
+          ] + [""] * (len(columns) - 1))
+
+      findings_table = Table(
+          table_data,
+          colWidths=[
+              17*mm,
+              20*mm,
+              22*mm,
+              35*mm,
+              75*mm,
+              40*mm,
+              28*mm,
+              35*mm
+          ],
+          repeatRows=1,
+          splitByRow=1
+      )
+
+      findings_table.setStyle(TableStyle([
+          ("BACKGROUND", (0, 0), (-1, 0),
+           colors.HexColor("#17365D")),
+          ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+          ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+          ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+           [colors.white, colors.HexColor("#F0F4F8")]),
+          ("GRID", (0, 0), (-1, -1), 0.35,
+           colors.HexColor("#D5DDE5")),
+          ("VALIGN", (0, 0), (-1, -1), "TOP"),
+          ("LEFTPADDING", (0, 0), (-1, -1), 4),
+          ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+          ("TOPPADDING", (0, 0), (-1, -1), 5),
+          ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
+      ]))
+
+      story.append(findings_table)
+
+      # -------------------------------------------------
+      # Page header and footer
+      # -------------------------------------------------
+      def add_page_number(canvas, document):
+          canvas.saveState()
+
+          width, height = page_size
+
+          canvas.setStrokeColor(colors.HexColor("#D5DDE5"))
+          canvas.line(
+              12*mm, 13*mm,
+              width-12*mm, 13*mm
+          )
+
+          canvas.setFont("Helvetica", 7)
+          canvas.setFillColor(colors.HexColor("#64748B"))
+
+          canvas.drawString(
+              12*mm, 8*mm,
+              "Black Duck Coverity | Confidential"
+          )
+
+          canvas.drawRightString(
+              width-12*mm, 8*mm,
+              f"Page {document.page}"
+          )
+
+          canvas.restoreState()
+
+      doc.build(
+          story,
+          onFirstPage=add_page_number,
+          onLaterPages=add_page_number
+      )
+
+      if not os.path.isfile(pdf_file) or os.path.getsize(pdf_file) == 0:
+          raise RuntimeError("PDF report was not generated.")
+
+      print("======================================")
+      print("Coverity PDF Report Generated")
+      print("======================================")
+      print(f"Project: {project}")
+      print(f"Stream: {stream}")
+      print(f"Total findings: {total}")
+      print(f"PDF: {pdf_file}")
+      print(f"Size: {os.path.getsize(pdf_file) / 1024:.2f} KB")
+      '@
+
+      # Write Python script without a UTF-8 BOM
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+      [System.IO.File]::WriteAllText(
+          $pythonScript,
+          $pythonCode,
+          $utf8NoBom
+      )
+
+      Write-Host "Generating Coverity PDF report..."
+
+      & python $pythonScript
+
+      if ($LASTEXITCODE -ne 0) {
+          throw "PDF report generation failed. Exit code: $LASTEXITCODE"
+      }
+
+      if (!(Test-Path $pdfFile)) {
+          throw "Coverity PDF report was not generated."
+      }
+
+      Write-Host "PDF report generated successfully: $pdfFile"
+
+      Get-ChildItem $reportDir |
+          Select-Object Name, Length
+
+# 9. Publish Coverity CSV and PDF Reports
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Coverity Security Reports'
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\Coverity-Reports'
+    ArtifactName: 'Coverity-Security-Reports'
+    publishLocation: 'Container'

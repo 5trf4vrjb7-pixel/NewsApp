@@ -1,0 +1,830 @@
+
+trigger:
+  - main
+
+pool:
+  name: Default
+
+variables:
+  - group: BlackDuck-SCA-Variables
+
+  # Java 17 installation
+  - name: JDK17_HOME
+    value: 'C:\Program Files\Eclipse Adoptium\jdk-17.0.21.9-hotspot'
+
+  # Black Duck Bridge CLI download URL
+  - name: BRIDGE_DOWNLOAD_URL
+    value: 'https://repo.blackduck.com/bds-integrations-release/com/blackduck/integration/bridge/binaries/bridge-cli-bundle/latest/bridge-cli-bundle-win64.zip'
+
+steps:
+  - checkout: self
+
+  # ============================================================
+  # STEP 1: Validate Windows Agent
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      Write-Host "================================"
+      Write-Host "Checking Windows Agent"
+      Write-Host "================================"
+
+      Write-Host "Computer: $env:COMPUTERNAME"
+      Write-Host "Repository: $(Build.Repository.Name)"
+      Write-Host "Source: $(Build.SourcesDirectory)"
+
+      if (!(Test-Path "$(Build.SourcesDirectory)")) {
+          throw "Repository directory not found."
+      }
+
+      Write-Host "Agent validation successful."
+    displayName: 'Step 1 - Check Windows Agent'
+
+  # ============================================================
+  # STEP 2: Configure and Verify Java 17
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      Write-Host "================================"
+      Write-Host "Configuring Java 17"
+      Write-Host "================================"
+
+      $javaHome = $env:JDK17_HOME
+      $javaExe = Join-Path $javaHome "bin\java.exe"
+
+      if (!(Test-Path $javaExe)) {
+          throw "Java executable not found: $javaExe"
+      }
+
+      $env:JAVA_HOME = $javaHome
+      $javaBin = Join-Path $javaHome "bin"
+      $env:PATH = "$javaBin;$env:PATH"
+
+      Write-Host "JAVA_HOME: $env:JAVA_HOME"
+      Write-Host "Java executable: $javaExe"
+
+      $javaOutput = cmd.exe /c "`"$javaExe`" -version 2>&1"
+      $javaExitCode = $LASTEXITCODE
+
+      $javaOutput | ForEach-Object { Write-Host $_ }
+
+      if ($javaExitCode -ne 0) {
+          throw "Java execution failed. Exit code: $javaExitCode"
+      }
+
+      $versionText = $javaOutput -join " "
+
+      if ($versionText -notmatch '17\.') {
+          throw "Java 17 is required. Detected version: $versionText"
+      }
+
+      Write-Host "##vso[task.setvariable variable=JAVA_HOME]$javaHome"
+      Write-Host "##vso[task.prependpath]$javaBin"
+
+      Write-Host "Java 17 configuration successful."
+    displayName: 'Step 2 - Configure and Verify Java 17'
+    env:
+      JDK17_HOME: $(JDK17_HOME)
+
+  # ============================================================
+  # STEP 3: Locate Android Gradle Project
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      $env:JAVA_HOME = $env:JDK17_HOME
+      $javaBin = Join-Path $env:JDK17_HOME "bin"
+      $env:PATH = "$javaBin;$env:PATH"
+
+      Write-Host "================================"
+      Write-Host "Locating Android Gradle Project"
+      Write-Host "================================"
+
+      Write-Host "JAVA_HOME: $env:JAVA_HOME"
+
+      $javaExe = Join-Path $env:JAVA_HOME "bin\java.exe"
+
+      $javaOutput = cmd.exe /c "`"$javaExe`" -version 2>&1"
+      $javaExitCode = $LASTEXITCODE
+
+      $javaOutput | ForEach-Object { Write-Host $_ }
+
+      if ($javaExitCode -ne 0) {
+          throw "Java verification failed."
+      }
+
+      $versionText = $javaOutput -join " "
+
+      if ($versionText -notmatch '17\.') {
+          throw "Gradle requires Java 17. Detected: $versionText"
+      }
+
+      $source = "$(Build.SourcesDirectory)"
+
+      $settingsFile = Get-ChildItem `
+          -Path $source `
+          -Recurse `
+          -File `
+          -Include settings.gradle,settings.gradle.kts |
+          Where-Object {
+              $_.FullName -notmatch '\\(\.git|\.gradle|build)\\'
+          } |
+          Select-Object -First 1
+
+      if (!$settingsFile) {
+          throw "Could not find settings.gradle or settings.gradle.kts."
+      }
+
+      $projectRoot = $settingsFile.Directory.FullName
+      $gradleWrapper = Join-Path $projectRoot "gradlew.bat"
+
+      Write-Host "Android Project Root: $projectRoot"
+      Write-Host "Gradle Settings File: $($settingsFile.Name)"
+
+      if (!(Test-Path $gradleWrapper)) {
+          throw "gradlew.bat not found in Android project root."
+      }
+
+      Write-Host "Validating Gradle Wrapper..."
+
+      Push-Location $projectRoot
+
+      try {
+          $gradleOutput = cmd.exe /c "`"$gradleWrapper`" --version 2>&1"
+          $gradleExitCode = $LASTEXITCODE
+
+          $gradleOutput | ForEach-Object { Write-Host $_ }
+
+          if ($gradleExitCode -ne 0) {
+              throw "Gradle wrapper validation failed. Exit code: $gradleExitCode"
+          }
+
+          Write-Host "Gradle validation completed."
+      }
+      finally {
+          Pop-Location
+      }
+
+      Write-Host "##vso[task.setvariable variable=ANDROID_PROJECT_ROOT]$projectRoot"
+
+      Write-Host "Android Gradle project validation successful."
+    displayName: 'Step 3 - Locate Android Gradle Project'
+    env:
+      JDK17_HOME: $(JDK17_HOME)
+
+  # ============================================================
+  # STEP 4: Check Black Duck Connectivity
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      Write-Host "================================"
+      Write-Host "Checking Black Duck Connectivity"
+      Write-Host "================================"
+
+      if ([string]::IsNullOrWhiteSpace($env:BLACKDUCK_URL)) {
+          throw "BLACKDUCK_URL is missing."
+      }
+
+      if ([string]::IsNullOrWhiteSpace($env:BLACKDUCK_API_TOKEN)) {
+          throw "BLACKDUCK_API_TOKEN is missing."
+      }
+
+      Write-Host "Black Duck URL: $env:BLACKDUCK_URL"
+      Write-Host "API Token: Configured"
+
+      $curlOutput = & curl.exe -k -sS `
+          -o NUL `
+          -w "%{http_code}" `
+          --connect-timeout 20 `
+          --max-time 60 `
+          "$($env:BLACKDUCK_URL.TrimEnd('/'))"
+
+      $curlExitCode = $LASTEXITCODE
+
+      Write-Host "CURL Exit Code: $curlExitCode"
+      Write-Host "HTTP Status: $curlOutput"
+
+      if ($curlExitCode -ne 0) {
+          throw "Black Duck connection failed."
+      }
+
+      if ($curlOutput -notmatch '^(200|301|302|401|403)$') {
+          throw "Unexpected HTTP status: $curlOutput"
+      }
+
+      Write-Host "Black Duck connectivity successful."
+    displayName: 'Step 4 - Check Black Duck Connectivity'
+    env:
+      BLACKDUCK_URL: $(BLACKDUCK_URL)
+      BLACKDUCK_API_TOKEN: $(BLACKDUCK_API_TOKEN)
+
+  # ============================================================
+  # STEP 5: Download and Extract Bridge CLI
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      Write-Host "================================"
+      Write-Host "Downloading Black Duck Bridge CLI"
+      Write-Host "================================"
+
+      $bridgeDirectory = "$(Agent.TempDirectory)\BlackDuckBridge"
+      $zipFile = "$(Agent.TempDirectory)\bridge-cli-bundle-win64.zip"
+
+      New-Item -ItemType Directory -Force -Path $bridgeDirectory | Out-Null
+
+      $downloadUrl = $env:BRIDGE_DOWNLOAD_URL
+
+      Write-Host "Download URL: $downloadUrl"
+
+      & curl.exe -fLsS -L `
+          --retry 3 `
+          --retry-delay 5 `
+          --connect-timeout 30 `
+          --max-time 300 `
+          -o $zipFile `
+          "$downloadUrl"
+
+      $downloadExitCode = $LASTEXITCODE
+
+      if ($downloadExitCode -ne 0) {
+          throw "Bridge CLI download failed. CURL exit code: $downloadExitCode"
+      }
+
+      if (!(Test-Path $zipFile)) {
+          throw "Bridge CLI ZIP file was not downloaded."
+      }
+
+      $zipInfo = Get-Item $zipFile
+
+      if ($zipInfo.Length -lt 100000) {
+          throw "Downloaded ZIP file is unexpectedly small: $($zipInfo.Length) bytes"
+      }
+
+      Write-Host "Downloaded ZIP size: $($zipInfo.Length) bytes"
+      Write-Host "Extracting Bridge CLI..."
+
+      Expand-Archive `
+          -Path $zipFile `
+          -DestinationPath $bridgeDirectory `
+          -Force
+
+      $bridgeExe = Get-ChildItem `
+          -Path $bridgeDirectory `
+          -Recurse `
+          -File `
+          -Filter "bridge-cli.exe" |
+          Select-Object -First 1
+
+      if (!$bridgeExe) {
+          throw "bridge-cli.exe was not found after extraction."
+      }
+
+      Write-Host "Bridge CLI found: $($bridgeExe.FullName)"
+
+      Write-Host "##vso[task.setvariable variable=BRIDGE_CLI_PATH]$($bridgeExe.FullName)"
+
+      Write-Host "Bridge CLI download and extraction successful."
+    displayName: 'Step 5 - Download Bridge CLI'
+    env:
+      BRIDGE_DOWNLOAD_URL: $(BRIDGE_DOWNLOAD_URL)
+
+  # ============================================================
+  # STEP 6: Execute Black Duck SCA Scan
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      # Force Java 17 before Bridge CLI starts
+      $env:JAVA_HOME = $env:JDK17_HOME
+      $javaBin = Join-Path $env:JDK17_HOME "bin"
+      $env:PATH = "$javaBin;$env:PATH"
+
+      Write-Host "================================"
+      Write-Host "Starting Black Duck SCA Scan"
+      Write-Host "================================"
+
+      $javaExe = Join-Path $env:JAVA_HOME "bin\java.exe"
+
+      Write-Host "JAVA_HOME: $env:JAVA_HOME"
+      Write-Host "Java executable: $javaExe"
+
+      if (!(Test-Path $javaExe)) {
+          throw "Java executable not found: $javaExe"
+      }
+
+      $javaOutput = cmd.exe /c "`"$javaExe`" -version 2>&1"
+      $javaExitCode = $LASTEXITCODE
+
+      $javaOutput | ForEach-Object { Write-Host $_ }
+
+      if ($javaExitCode -ne 0) {
+          throw "Java verification failed. Exit code: $javaExitCode"
+      }
+
+      $versionText = $javaOutput -join " "
+
+      if ($versionText -notmatch '17\.') {
+          throw "Bridge requires Java 17. Detected: $versionText"
+      }
+
+      Write-Host "Resolved Java from PATH:"
+      (Get-Command java).Source
+
+      $bridgeExe = "$(BRIDGE_CLI_PATH)"
+      $projectRoot = "$(ANDROID_PROJECT_ROOT)"
+
+      $logDirectory = "$(Build.ArtifactStagingDirectory)\BlackDuck-SCA-Logs"
+      $scanLog = Join-Path $logDirectory "bridge-scan-output.txt"
+
+      New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+
+      if (!(Test-Path $bridgeExe)) {
+          throw "Bridge CLI executable not found: $bridgeExe"
+      }
+
+      if (!(Test-Path $projectRoot)) {
+          throw "Android project directory not found: $projectRoot"
+      }
+
+      if ([string]::IsNullOrWhiteSpace($env:BLACKDUCK_URL)) {
+          throw "BLACKDUCK_URL is missing."
+      }
+
+      if ([string]::IsNullOrWhiteSpace($env:BLACKDUCK_API_TOKEN)) {
+          throw "BLACKDUCK_API_TOKEN is missing."
+      }
+
+      Write-Host "Android Project: $projectRoot"
+      Write-Host "Bridge CLI: $bridgeExe"
+      Write-Host "Project Name: $env:DETECT_PROJECT_NAME"
+      Write-Host "Project Version: $env:DETECT_PROJECT_VERSION_NAME"
+      Write-Host "Branch: $(Build.SourceBranchName)"
+      Write-Host "Detect Required Accuracy: $env:DETECT_ACCURACY_REQUIRED"
+      Write-Host "Scan log: $scanLog"
+
+      Push-Location $projectRoot
+
+      try {
+          $bridgeArgs = @(
+              '--stage',
+              'blackducksca'
+          )
+
+          Write-Host "Executing Bridge CLI..."
+
+          $ErrorActionPreference = 'Continue'
+
+          & $bridgeExe @bridgeArgs 2>&1 |
+              Tee-Object -FilePath $scanLog
+
+          $scanExitCode = $LASTEXITCODE
+
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "================================"
+          Write-Host "Bridge CLI Exit Code: $scanExitCode"
+          Write-Host "================================"
+
+          if ($scanExitCode -ne 0) {
+              Write-Host "Bridge CLI returned a failure status."
+              throw "Black Duck SCA scan failed. Exit code: $scanExitCode. Check bridge-scan-output.txt."
+          }
+
+          Write-Host "Black Duck SCA scan completed successfully."
+      }
+      finally {
+          Pop-Location
+      }
+    displayName: 'Step 6 - Run Black Duck SCA Scan'
+    env:
+      JDK17_HOME: $(JDK17_HOME)
+
+      BLACKDUCK_URL: $(BLACKDUCK_URL)
+      BLACKDUCK_API_TOKEN: $(BLACKDUCK_API_TOKEN)
+
+      BRIDGE_BLACKDUCKSCA_URL: $(BLACKDUCK_URL)
+      BRIDGE_BLACKDUCKSCA_TOKEN: $(BLACKDUCK_API_TOKEN)
+      BRIDGE_BLACKDUCKSCA_SCAN_FULL: 'true'
+      BRIDGE_BLACKDUCKSCA_WAITFORSCAN: 'true'
+
+      # Allow Detect to complete when extraction accuracy is LOW
+      DETECT_ACCURACY_REQUIRED: 'NONE'
+
+      # TEMPORARY LAB TESTING ONLY
+      BRIDGE_NETWORK_SSL_TRUSTALL: 'true'
+
+      # Black Duck project identification
+      DETECT_PROJECT_NAME: $(Build.Repository.Name)
+      DETECT_PROJECT_VERSION_NAME: $(Build.SourceBranchName)
+      DETECT_CODE_LOCATION_NAME: $(Build.Repository.Name)-$(Build.SourceBranchName)
+
+      # Android project directory
+      BRIDGE_PROJECT_DIRECTORY: $(ANDROID_PROJECT_ROOT)
+
+      # Enable diagnostic logs
+      INCLUDE_DIAGNOSTICS: 'true'
+
+  # ============================================================
+  # STEP 7: Collect Bridge Logs
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Continue'
+
+      Write-Host "================================"
+      Write-Host "Collecting Bridge Logs"
+      Write-Host "================================"
+
+      $artifactDirectory = "$(Build.ArtifactStagingDirectory)\BlackDuck-SCA-Logs"
+
+      New-Item -ItemType Directory -Force -Path $artifactDirectory | Out-Null
+
+      $logLocations = @(
+          @{
+              Path = "$(ANDROID_PROJECT_ROOT)\.bridge"
+              Name = "Project-Bridge-Logs"
+          },
+          @{
+              Path = "$env:USERPROFILE\.bridge"
+              Name = "User-Bridge-Logs"
+          }
+      )
+
+      foreach ($logLocation in $logLocations) {
+          $sourcePath = $logLocation.Path
+          $destinationName = $logLocation.Name
+
+          if (Test-Path $sourcePath) {
+              Write-Host "Collecting logs from: $sourcePath"
+
+              $destination = Join-Path $artifactDirectory $destinationName
+
+              Copy-Item `
+                  -Path $sourcePath `
+                  -Destination $destination `
+                  -Recurse `
+                  -Force `
+                  -ErrorAction Continue
+
+              Write-Host "Logs copied to: $destination"
+          }
+          else {
+              Write-Host "Log directory not found: $sourcePath"
+          }
+      }
+
+      Write-Host "Bridge log collection completed."
+    condition: always()
+    displayName: 'Step 7 - Collect Bridge Logs'
+
+  # ============================================================
+  # STEP 8: Generate and Download Native Black Duck
+  #         Vulnerability Status Report
+  # ============================================================
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+
+      Write-Host "============================================"
+      Write-Host "Generating Black Duck Vulnerability Status Report"
+      Write-Host "============================================"
+
+      $baseUrl = $env:BLACKDUCK_URL.TrimEnd('/')
+      $apiToken = $env:BLACKDUCK_API_TOKEN
+      $projectName = $env:DETECT_PROJECT_NAME
+      $versionName = $env:DETECT_PROJECT_VERSION_NAME
+
+      if ([string]::IsNullOrWhiteSpace($baseUrl)) {
+          throw "BLACKDUCK_URL is missing."
+      }
+
+      if ([string]::IsNullOrWhiteSpace($apiToken)) {
+          throw "BLACKDUCK_API_TOKEN is missing."
+      }
+
+      if ([string]::IsNullOrWhiteSpace($projectName)) {
+          throw "Project name is missing."
+      }
+
+      if ([string]::IsNullOrWhiteSpace($versionName)) {
+          throw "Project version is missing."
+      }
+
+      # Temporary API files are stored outside the published artifact.
+      $tempDirectory = Join-Path "$(Agent.TempDirectory)" "BlackDuck-Vulnerability-API"
+      $reportDirectory = "$(Build.ArtifactStagingDirectory)\BlackDuck-Vulnerability-Status-Report"
+
+      New-Item -ItemType Directory -Force -Path $tempDirectory | Out-Null
+      New-Item -ItemType Directory -Force -Path $reportDirectory | Out-Null
+
+      $authFile = Join-Path $tempDirectory "auth-response.json"
+      $projectFile = Join-Path $tempDirectory "project-response.json"
+      $versionFile = Join-Path $tempDirectory "version-response.json"
+      $postFile = Join-Path $tempDirectory "report-create-response.json"
+      $postHeaders = Join-Path $tempDirectory "report-create-headers.txt"
+      $statusFile = Join-Path $tempDirectory "report-status.json"
+      $payloadFile = Join-Path $tempDirectory "report-request.json"
+
+      $reportZip = Join-Path $reportDirectory "BlackDuck-Vulnerability-Status-Report.zip"
+
+      # --------------------------------------------------------
+      # 8.1 Authenticate using Black Duck API token
+      # --------------------------------------------------------
+      Write-Host "Authenticating with Black Duck API..."
+
+      $authStatus = & curl.exe -k -sS `
+          -X POST `
+          -H "Accept: application/vnd.blackducksoftware.user-4+json" `
+          -H "Authorization: token $apiToken" `
+          -o $authFile `
+          -w "%{http_code}" `
+          "$baseUrl/api/tokens/authenticate"
+
+      $authExitCode = $LASTEXITCODE
+
+      if ($authExitCode -ne 0 -or $authStatus -ne "200") {
+          throw "Black Duck authentication failed. HTTP: $authStatus. $(Get-Content $authFile -Raw)"
+      }
+
+      $authResponse = Get-Content $authFile -Raw | ConvertFrom-Json
+      $bearerToken = $authResponse.bearerToken
+
+      if ([string]::IsNullOrWhiteSpace($bearerToken)) {
+          throw "Authentication response did not contain bearerToken."
+      }
+
+      Write-Host "Black Duck authentication successful."
+
+      # --------------------------------------------------------
+      # 8.2 Find project by exact project name
+      # --------------------------------------------------------
+      Write-Host "Searching for project: $projectName"
+
+      $encodedProjectQuery = [uri]::EscapeDataString("name:$projectName")
+      $projectsUrl = "$baseUrl/api/projects?q=$encodedProjectQuery&limit=100"
+
+      $projectsStatus = & curl.exe -k -sS `
+          -H "Authorization: Bearer $bearerToken" `
+          -H "Accept: */*" `
+          -o $projectFile `
+          -w "%{http_code}" `
+          "$projectsUrl"
+
+      $projectsExitCode = $LASTEXITCODE
+
+      if ($projectsExitCode -ne 0 -or $projectsStatus -ne "200") {
+          throw "Failed to retrieve Black Duck projects. HTTP: $projectsStatus. $(Get-Content $projectFile -Raw)"
+      }
+
+      $projectsResponse = Get-Content $projectFile -Raw | ConvertFrom-Json
+
+      $matchingProjects = @(
+          $projectsResponse.items |
+          Where-Object { $_.name -eq $projectName }
+      )
+
+      if ($matchingProjects.Count -ne 1) {
+          throw "Expected exactly one project named '$projectName'. Found: $($matchingProjects.Count)"
+      }
+
+      $project = $matchingProjects[0]
+      $projectId = ($project._meta.href.TrimEnd('/') -split '/')[-1]
+
+      if ([string]::IsNullOrWhiteSpace($projectId)) {
+          throw "Could not determine Black Duck project ID."
+      }
+
+      Write-Host "Project found: $projectName"
+      Write-Host "Project ID: $projectId"
+
+      # --------------------------------------------------------
+      # 8.3 Find project version by exact version name
+      # --------------------------------------------------------
+      Write-Host "Searching for project version: $versionName"
+
+      $encodedVersionQuery = [uri]::EscapeDataString("versionName:$versionName")
+      $versionsUrl = "$baseUrl/api/projects/$projectId/versions?q=$encodedVersionQuery&limit=100"
+
+      $versionsStatus = & curl.exe -k -sS `
+          -H "Authorization: Bearer $bearerToken" `
+          -H "Accept: */*" `
+          -o $versionFile `
+          -w "%{http_code}" `
+          "$versionsUrl"
+
+      $versionsExitCode = $LASTEXITCODE
+
+      if ($versionsExitCode -ne 0 -or $versionsStatus -ne "200") {
+          throw "Failed to retrieve project versions. HTTP: $versionsStatus. $(Get-Content $versionFile -Raw)"
+      }
+
+      $versionsResponse = Get-Content $versionFile -Raw | ConvertFrom-Json
+
+      $matchingVersions = @(
+          $versionsResponse.items |
+          Where-Object { $_.versionName -eq $versionName }
+      )
+
+      if ($matchingVersions.Count -ne 1) {
+          throw "Expected exactly one version named '$versionName'. Found: $($matchingVersions.Count)"
+      }
+
+      $version = $matchingVersions[0]
+      $projectVersionId = ($version._meta.href.TrimEnd('/') -split '/')[-1]
+
+      if ([string]::IsNullOrWhiteSpace($projectVersionId)) {
+          throw "Could not determine project version ID."
+      }
+
+      Write-Host "Project version found: $versionName"
+      Write-Host "Project version ID: $projectVersionId"
+
+      # --------------------------------------------------------
+      # 8.4 Create native Vulnerability Status Report
+      # --------------------------------------------------------
+      Write-Host "Requesting Vulnerability Status Report..."
+
+      $reportPayload = @{
+          reportFormat = "CSV"
+          projects     = @()
+      }
+
+      $reportJson = $reportPayload | ConvertTo-Json -Depth 10
+
+      [System.IO.File]::WriteAllText(
+          $payloadFile,
+          $reportJson,
+          (New-Object System.Text.UTF8Encoding($false))
+      )
+
+      # Black Duck version-report creation endpoint
+      $createReportUrl = "$baseUrl/api/versions/$projectVersionId/vulnerability-status-reports"
+
+      $createStatus = & curl.exe -k -sS `
+          -X POST `
+          -H "Authorization: Bearer $bearerToken" `
+          -H "Accept: */*" `
+          -H "Content-Type: application/json" `
+          -D $postHeaders `
+          -o $postFile `
+          -w "%{http_code}" `
+          --data-binary "@$payloadFile" `
+          "$createReportUrl"
+
+      $createExitCode = $LASTEXITCODE
+
+      Write-Host "Report creation HTTP status: $createStatus"
+
+      if ($createExitCode -ne 0 -or $createStatus -notmatch '^(200|201|202)$') {
+          $errorBody = Get-Content $postFile -Raw -ErrorAction SilentlyContinue
+          throw "Vulnerability Status Report creation failed. HTTP: $createStatus. Response: $errorBody"
+      }
+
+      # --------------------------------------------------------
+      # 8.5 Get report generation Location
+      # --------------------------------------------------------
+      $locationLine = Get-Content $postHeaders |
+          Where-Object { $_ -match '^\s*Location:' } |
+          Select-Object -Last 1
+
+      if (!$locationLine) {
+          throw "Black Duck did not return a Location header. Response: $(Get-Content $postFile -Raw)"
+      }
+
+      $locationValue = ($locationLine -replace '^\s*Location:\s*', '').Trim()
+
+      $reportStatusUrl = ([System.Uri]::new(
+          [System.Uri]("$baseUrl/"),
+          $locationValue
+      )).AbsoluteUri
+
+      $reportId = ($reportStatusUrl.TrimEnd('/') -split '/')[-1]
+
+      if ([string]::IsNullOrWhiteSpace($reportId)) {
+          throw "Could not determine report ID."
+      }
+
+      Write-Host "Report ID: $reportId"
+      Write-Host "Waiting for report generation..."
+
+      # --------------------------------------------------------
+      # 8.6 Wait for report generation to complete
+      # --------------------------------------------------------
+      $reportCompleted = $false
+      $maxAttempts = 60
+      $waitSeconds = 10
+
+      for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+
+          Write-Host "Checking report status. Attempt $attempt of $maxAttempts"
+
+          $statusCode = & curl.exe -k -sS `
+              -H "Authorization: Bearer $bearerToken" `
+              -H "Accept: */*" `
+              -o $statusFile `
+              -w "%{http_code}" `
+              "$reportStatusUrl"
+
+          $statusExitCode = $LASTEXITCODE
+
+          if ($statusExitCode -ne 0 -or $statusCode -ne "200") {
+              Write-Warning "Could not retrieve report status. HTTP: $statusCode"
+              Start-Sleep -Seconds $waitSeconds
+              continue
+          }
+
+          $statusResponse = Get-Content $statusFile -Raw | ConvertFrom-Json
+          $currentStatus = "$($statusResponse.status)".ToUpperInvariant()
+
+          Write-Host "Report status: $currentStatus"
+
+          if ($currentStatus -eq "COMPLETED") {
+              $reportCompleted = $true
+              break
+          }
+
+          if ($currentStatus -in @("FAILED", "ERROR")) {
+              throw "Black Duck report generation failed: $(Get-Content $statusFile -Raw)"
+          }
+
+          Start-Sleep -Seconds $waitSeconds
+      }
+
+      if (!$reportCompleted) {
+          throw "Report generation timed out."
+      }
+
+      Write-Host "Vulnerability Status Report generation completed."
+
+      # --------------------------------------------------------
+      # 8.7 Download original Black Duck report ZIP
+      # --------------------------------------------------------
+      Write-Host "Downloading Vulnerability Status Report..."
+
+      $downloadUrl = "$baseUrl/api/projects/$projectId/versions/$projectVersionId/reports/$reportId/download"
+
+      $downloadStatus = & curl.exe -k -sS `
+          -H "Authorization: Bearer $bearerToken" `
+          -H "Accept: application/zip" `
+          --retry 3 `
+          --retry-delay 5 `
+          --connect-timeout 30 `
+          --max-time 600 `
+          -o $reportZip `
+          -w "%{http_code}" `
+          "$downloadUrl"
+
+      $downloadExitCode = $LASTEXITCODE
+
+      if ($downloadExitCode -ne 0 -or $downloadStatus -ne "200") {
+          throw "Report download failed. HTTP: $downloadStatus. CURL: $downloadExitCode"
+      }
+
+      if (!(Test-Path $reportZip)) {
+          throw "Black Duck report ZIP was not downloaded."
+      }
+
+      $reportInfo = Get-Item $reportZip
+
+      if ($reportInfo.Length -lt 100) {
+          throw "Downloaded report is unexpectedly small: $($reportInfo.Length) bytes"
+      }
+
+      # Validate ZIP file signature
+      $fileSignature = [System.IO.File]::ReadAllBytes($reportZip)
+
+      if ($fileSignature[0] -ne 0x50 -or $fileSignature[1] -ne 0x4B) {
+          throw "Downloaded file is not a valid ZIP archive."
+      }
+
+      Write-Host "============================================"
+      Write-Host "Vulnerability Status Report Downloaded"
+      Write-Host "============================================"
+
+      Write-Host "Project: $projectName"
+      Write-Host "Version: $versionName"
+      Write-Host "Report ID: $reportId"
+      Write-Host "Report file: $reportZip"
+      Write-Host "Report size: $([math]::Round($reportInfo.Length / 1MB, 2)) MB"
+
+      Write-Host "##vso[task.setvariable variable=BLACKDUCK_VULNERABILITY_REPORT_ID]$reportId"
+
+    displayName: 'Step 8 - Generate and Download Vulnerability Status Report'
+    env:
+      BLACKDUCK_URL: $(BLACKDUCK_URL)
+      BLACKDUCK_API_TOKEN: $(BLACKDUCK_API_TOKEN)
+      DETECT_PROJECT_NAME: $(Build.Repository.Name)
+      DETECT_PROJECT_VERSION_NAME: $(Build.SourceBranchName)
+
+  # ============================================================
+  # STEP 9: Publish Black Duck Report and Logs
+  # ============================================================
+  - task: PublishBuildArtifacts@1
+    displayName: 'Step 9 - Publish Black Duck SCA Report Artifact'
+    condition: always()
+    inputs:
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+      ArtifactName: 'BlackDuck-SCA-Report'
+      publishLocation: 'Container'
+     
