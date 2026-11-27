@@ -1,4 +1,4 @@
-# Mal AI-Native Security Pipeline
+# AI-Native Security Pipeline
 
 A lightweight prototype of an AI-native security pipeline for
 agent-assisted software delivery. The dashboard simulates the journey
